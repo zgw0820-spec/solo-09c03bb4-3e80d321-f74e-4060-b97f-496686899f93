@@ -1,0 +1,2 @@
+# The service is pure stdlib; this file exists for convention.
+# Python >= 3.11 is required (see Dockerfile). No third-party packages.

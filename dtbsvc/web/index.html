@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DTB 槽位派生核验台 · v17</title>
+<style>
+  :root { --bg:#0f1420; --panel:#171e2e; --panel2:#1e2740; --line:#2b3650;
+          --txt:#e6ecf8; --muted:#93a0bd; --accent:#5b9dff; --ok:#3ecf8e; --bad:#ff6b6b; --warn:#ffc857; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.55 -apple-system,"Segoe UI",Roboto,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:14px 22px; background:linear-gradient(90deg,#16203a,#101728); border-bottom:1px solid var(--line);
+           display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; font-weight:650; }
+  header .sub { color:var(--muted); font-size:12.5px; }
+  .pill { font-size:12px; padding:2px 9px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
+  .pill.ok { color:var(--ok); border-color:#27604a; }
+  main { display:grid; grid-template-columns: 380px 1fr; gap:16px; padding:16px 22px 60px; max-width:1500px; margin:0 auto; }
+  @media (max-width:1080px){ main { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:16px; }
+  .card h2 { font-size:14px; margin:0 0 10px; display:flex; align-items:center; gap:8px; }
+  .card h2 .n { background:var(--panel2); color:var(--accent); border-radius:6px; font-size:11px; padding:1px 7px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
+  input,select,textarea,button { font:inherit; }
+  input,select,textarea { width:100%; background:var(--panel2); border:1px solid var(--line); color:var(--txt);
+          border-radius:8px; padding:7px 9px; outline:none; }
+  input:focus,select:focus,textarea:focus { border-color:var(--accent); }
+  textarea { min-height:120px; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; }
+  button { cursor:pointer; border:1px solid var(--accent); background:#22406e; color:#eaf1ff; border-radius:8px;
+           padding:7px 13px; font-size:13px; margin:6px 6px 0 0; transition:filter .15s; }
+  button:hover { filter:brightness(1.15); }
+  button.ghost { background:var(--panel2); border-color:var(--line); color:var(--txt); }
+  button.danger { border-color:#7a3340; background:#4a2230; }
+  button.small { padding:3px 9px; font-size:12px; margin:0; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .muted { color:var(--muted); font-size:12.5px; }
+  .sample { border:1px solid var(--line); border-radius:9px; padding:9px 11px; margin-bottom:8px; background:var(--panel2); }
+  .sample .t { font-weight:600; font-size:13px; }
+  .tag { font-size:10.5px; padding:1px 7px; border-radius:999px; margin-left:6px; vertical-align:middle; }
+  .tag.valid { background:#173f31; color:var(--ok); }
+  .tag.bad { background:#47222b; color:var(--bad); }
+  .tag.warn { background:#463a17; color:var(--warn); }
+  .sample .d { color:var(--muted); font-size:12px; margin:3px 0 6px; }
+  pre.out { background:#0b101d; border:1px solid var(--line); border-radius:9px; padding:10px 12px; overflow:auto;
+            max-height:420px; font-size:12px; font-family:ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-word; }
+  .err { color:var(--bad); } .okc { color:var(--ok); } .warnc { color:var(--warn); }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th,td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  code { background:var(--panel2); padding:1px 5px; border-radius:5px; font-size:12px; }
+  .hidden { display:none; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  @media (max-width:640px){ .grid2{grid-template-columns:1fr;} }
+  .scroll { overflow:auto; max-height:340px; }
+  a { color:var(--accent); }
+  .toast { position:fixed; right:18px; bottom:18px; max-width:420px; background:var(--panel2); border:1px solid var(--line);
+           border-radius:10px; padding:11px 15px; box-shadow:0 8px 30px #0008; font-size:13px; z-index:50; }
+  .toast.bad { border-color:#7a3340; } .toast.ok { border-color:#27604a; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🔧 DTB 槽位派生核验台</h1>
+  <span class="sub">v17 Flattened Device Tree · 头/三块校验 · 槽位原子派生 · 跨槽地址冲突仲裁</span>
+  <span class="pill" id="health-pill">checking…</span>
+  <span style="flex:1"></span>
+  <a class="pill" href="/openapi.json" target="_blank">OpenAPI</a>
+  <a class="pill" href="/api/v1/samples" target="_blank">samples JSON</a>
+</header>
+
+<main>
+  <!-- ============================ LEFT COLUMN ============================ -->
+  <div>
+    <section class="card">
+      <h2><span class="n">1</span> 内置样本 / 上传校验</h2>
+      <div id="sample-list" class="scroll"><span class="muted">加载样本…</span></div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:12px 0">
+      <label>或上传 .dtb 做无状态校验（不建底座）</label>
+      <input type="file" id="validate-file" accept=".dtb,application/octet-stream">
+      <button onclick="validateUpload()">校验上传文件</button>
+      <button class="ghost" onclick="loadValidateSample()">校验当前选中样本</button>
+    </section>
+
+    <section class="card">
+      <h2><span class="n">2</span> 建底座</h2>
+      <label>底座名称（可选）</label>
+      <input id="base-name" placeholder="chassis-main">
+      <div class="row" style="margin-top:8px">
+        <button onclick="createBaseFromSample()">用选中样本建底座</button>
+      </div>
+      <label>或上传 .dtb 建底座（校验失败则不创建、状态不变）</label>
+      <input type="file" id="base-file" accept=".dtb,application/octet-stream">
+      <button onclick="createBaseFromUpload()">上传并建底座</button>
+    </section>
+
+    <section class="card">
+      <h2><span class="n">3</span> 底座与槽位</h2>
+      <div class="row">
+        <select id="base-select" style="flex:1"></select>
+        <button class="small ghost" onclick="refreshBases()">刷新</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="slot-id" placeholder="槽位 ID，如 slot-0（留空自动）" style="flex:1">
+        <button onclick="bindSlot()">绑定槽位</button>
+      </div>
+      <label>当前槽位</label>
+      <div class="row">
+        <select id="slot-select" style="flex:1"></select>
+        <button class="small ghost" onclick="refreshSlots()">刷新</button>
+        <button class="small danger" onclick="unbindSlot()">解绑</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="ghost" onclick="loadSlot()">查看槽位状态</button>
+        <a id="slot-dtb-link" href="#" target="_blank"><button class="ghost" type="button">导出该槽 .dtb</button></a>
+      </div>
+      <div id="slot-summary" class="muted" style="margin-top:8px"></div>
+    </section>
+  </div>
+
+  <!-- ============================ RIGHT COLUMN =========================== -->
+  <div>
+    <section class="card">
+      <h2><span class="n">A</span> 校验报告 <span class="muted" id="report-title"></span></h2>
+      <pre class="out" id="report-out">选择样本或上传文件后，这里显示带字节偏移与原因的诊断。</pre>
+    </section>
+
+    <section class="card">
+      <h2><span class="n">B</span> 原子订单（整单校验，冲突整单拒收）</h2>
+      <div class="grid2">
+        <div>
+          <label>快捷：set_status（节点路径 / status）</label>
+          <div class="row">
+            <input id="op-status-node" value="/soc@10000000/i2c@10030000">
+            <select id="op-status-value" style="width:120px"><option>okay</option><option>disabled</option></select>
+            <button class="small" onclick="addStatusOp()">加入</button>
+          </div>
+        </div>
+        <div>
+          <label>快捷：命名保留区</label>
+          <div class="row">
+            <input id="op-res-name" placeholder="dma-pool" value="dma-pool">
+            <select id="op-res-mode" style="width:110px"><option value="shared">shared 共享</option><option value="exclusive">exclusive 独占</option></select>
+          </div>
+          <div class="row" style="margin-top:4px">
+            <input id="op-res-start" placeholder="start hex/dec" value="0x82000000">
+            <input id="op-res-size" placeholder="size" value="0x01000000">
+            <button class="small" onclick="addResOp()">加入</button>
+          </div>
+        </div>
+      </div>
+      <label>订单 JSON（operations）</label>
+      <textarea id="order-json"></textarea>
+      <div class="row">
+        <button onclick="submitOrder(false)">提交订单</button>
+        <button class="ghost" onclick="submitOrder(true)">Dry-run 预检</button>
+        <button class="ghost" onclick="loadExampleOrder()">填入示例</button>
+        <button class="ghost" onclick="clearOrder()">清空</button>
+      </div>
+      <pre class="out" id="order-out" style="margin-top:10px">订单结果将显示在这里。</pre>
+    </section>
+
+    <section class="card">
+      <h2><span class="n">C</span> 底座树与地址图</h2>
+      <div class="row">
+        <button class="ghost" onclick="loadBaseDetail()">加载选中底座详情</button>
+        <button class="ghost" onclick="loadReservationMap()">跨槽保留区视图</button>
+        <a id="base-dtb-link" href="#" target="_blank"><button class="ghost" type="button">下载底座原始 .dtb</button></a>
+        <button class="danger" onclick="deleteBase()">删除底座（在用则拒绝）</button>
+      </div>
+      <pre class="out" id="base-out" style="margin-top:10px">尚未加载。</pre>
+    </section>
+  </div>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const API = "/api/v1";
+let selectedSample = "valid-v17";
+let bases = [], slots = [];
+
+function toast(msg, kind="") {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.className = "toast " + kind;
+  clearTimeout(t._timer);
+  t._timer = setTimeout(()=>t.classList.add("hidden"), 5200);
+}
+async function api(method, path, body, raw, ctype) {
+  const opt = { method, headers:{} };
+  if (raw !== undefined) { opt.body = raw; opt.headers["Content-Type"] = ctype || "application/octet-stream"; }
+  else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(API + path, opt);
+  const ct = r.headers.get("content-type") || "";
+  const data = ct.includes("application/json") ? await r.json() : await r.text();
+  return { status:r.status, data, headers:r.headers };
+}
+function showReport(title, rep) {
+  document.getElementById("report-title").textContent = title;
+  const out = document.getElementById("report-out");
+  if (typeof rep === "string") { out.textContent = rep; return; }
+  let lines = [];
+  lines.push(`ok=${rep.ok}  errors=${rep.error_count}  warnings=${rep.warning_count}`);
+  if (rep.summary) { const s=rep.summary; lines.push(`size=${s.size} nodes=${s.node_count} props=${s.property_count} phandles=${s.phandle_count}`); }
+  for (const e of (rep.errors||[]))
+    lines.push(`[ERROR] ${e.code} @offset=${e.offset===undefined?"-":e.offset}\n        ${e.reason}`);
+  for (const w of (rep.warnings||[]))
+    lines.push(`[WARN ] ${w.code} @offset=${w.offset===undefined?"-":w.offset}  ${w.reason}`);
+  if (!rep.errors && !rep.warnings) lines.push("✅ 结构、块对齐/边界/重叠、闭合、命名唯一性与 phandle 全部通过。");
+  out.innerHTML = lines.map(l=>{
+    if (l.startsWith("[ERROR]")) return `<span class="err">${escapeHtml(l)}</span>`;
+    if (l.startsWith("[WARN ]")) return `<span class="warnc">${escapeHtml(l)}</span>`;
+    if (l.startsWith("ok=")) return `<span class="${rep.ok?'okc':'err'}">${escapeHtml(l)}</span>`;
+    return escapeHtml(l);
+  }).join("\n");
+}
+function escapeHtml(s){ return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c])); }
+
+async function init() {
+  try { const h = await api("GET","/healthz");
+    document.getElementById("health-pill").textContent = "● " + h.data.status + " v" + h.data.version;
+    document.getElementById("health-pill").className = "pill ok";
+  } catch(e){ document.getElementById("health-pill").textContent = "服务不可达"; }
+  const s = await api("GET","/samples");
+  const box = document.getElementById("sample-list");
+  box.innerHTML = "";
+  for (const smp of s.data.samples) {
+    const div = document.createElement("div"); div.className="sample";
+    const bad = smp.category!=="valid";
+    div.innerHTML = `<div class="t">${smp.id} <span class="tag ${bad?'bad':'valid'}">${escapeHtml(smp.category)}</span></div>
+      <div class="d">${escapeHtml(smp.title)}<br>${escapeHtml(smp.description)}</div>
+      <div class="row">
+        <button class="small" onclick="selectSample('${smp.id}')">选中</button>
+        <button class="small ghost" onclick="reportSample('${smp.id}')">校验报告</button>
+        <a href="${API}/samples/${smp.id}/dtb" target="_blank"><button class="small ghost" type="button">下载</button></a>
+      </div>`;
+    box.appendChild(div);
+  }
+  document.getElementById("order-json").value = JSON.stringify({operations:[
+    {op:"set_status",node:"/soc@10000000/i2c@10030000",status:"okay"},
+    {op:"put_reservation",name:"dma-pool",mode:"shared",start:0x82000000,size:0x01000000}
+  ]}, null, 2);
+  await refreshBases(); await refreshSlots();
+}
+function selectSample(id){ selectedSample=id; toast("已选中样本 "+id); }
+async function reportSample(id){
+  selectedSample=id;
+  const r = await api("GET",`/samples/${id}/report`);
+  showReport("样本 "+id, r.data);
+}
+async function loadValidateSample(){ await reportSample(selectedSample); }
+async function validateUpload(){
+  const f = document.getElementById("validate-file").files[0];
+  if (!f) return toast("请先选择文件","bad");
+  const buf = await f.arrayBuffer();
+  const r = await api("POST","/validate", null, new Uint8Array(buf), "application/octet-stream");
+  showReport("上传 "+f.name, r.data);
+}
+async function createBaseFromSample(){
+  const name = document.getElementById("base-name").value.trim();
+  const r = await api("POST","/bases",{sample_id:selectedSample, ...(name?{name}:{})});
+  if (r.status===201){ toast("底座已创建："+r.data.base.id,"ok"); document.getElementById("base-name").value=""; await refreshBases(); selectBase(r.data.base.id); }
+  else { showReport("建底座失败（状态不变）", r.data); toast("建底座被拒绝："+(r.data.error?.code||r.status),"bad"); }
+}
+async function createBaseFromUpload(){
+  const f = document.getElementById("base-file").files[0];
+  if (!f) return toast("请先选择 .dtb 文件","bad");
+  const fd = new FormData(); fd.append("file", f, f.name);
+  const name = document.getElementById("base-name").value.trim();
+  if (name) fd.append("name", name);
+  const r = await fetch(API+"/bases",{method:"POST",body:fd});
+  const data = await r.json();
+  if (r.ok){ toast("底座已创建："+data.base.id,"ok"); await refreshBases(); selectBase(data.base.id); }
+  else { showReport("上传建底座失败（未创建）", data); toast("校验失败，详见报告","bad"); }
+}
+async function refreshBases(){
+  const r = await api("GET","/bases"); bases = r.data.bases||[];
+  const sel = document.getElementById("base-select");
+  const cur = sel.value;
+  sel.innerHTML = bases.map(b=>`<option value="${b.id}">${b.name} · ${b.id} · 槽位 ${b.slot_count}${b.in_use?" · 在用":""}</option>`).join("")
+    || `<option value="">（无底座，请先创建）</option>`;
+  if (cur) sel.value=cur;
+  const b = bases.find(x=>x.id===sel.value);
+  document.getElementById("base-dtb-link").href = b ? `${API}/bases/${b.id}/dtb` : "#";
+}
+function selectedBaseId(){ return document.getElementById("base-select").value; }
+function selectBase(id){ const s=document.getElementById("base-select"); s.value=id; refreshSlots(); }
+async function bindSlot(){
+  const bid = selectedBaseId(); if(!bid) return toast("请先创建/选择底座","bad");
+  const sid = document.getElementById("slot-id").value.trim() || undefined;
+  const r = await api("POST",`/bases/${bid}/slots`, sid?{slot_id:sid}:{});
+  if (r.status===201){ toast("槽位已绑定："+r.data.slot.id,"ok"); document.getElementById("slot-id").value=""; await refreshSlots(); document.getElementById("slot-select").value=r.data.slot.id; loadSlot(); }
+  else toast("绑定失败："+(r.data.error?.message||r.status),"bad");
+}
+async function refreshSlots(){
+  const bid = selectedBaseId();
+  const r = await api("GET","/slots"+(bid?`?base_id=${encodeURIComponent(bid)}`:""));
+  slots = r.data.slots||[];
+  const sel = document.getElementById("slot-select");
+  const cur = sel.value;
+  sel.innerHTML = slots.map(s=>`<option value="${s.id}">${s.id}（底座 ${s.base_id}，订单 ${s.order_count}，保留区 ${s.reservations.length}）</option>`).join("")
+    || `<option value="">（该底座暂无槽位）</option>`;
+  if (cur && slots.some(s=>s.id===cur)) sel.value=cur;
+  document.getElementById("slot-dtb-link").href = sel.value ? `${API}/slots/${sel.value}/dtb` : "#";
+}
+function selectedSlotId(){ return document.getElementById("slot-select").value; }
+async function unbindSlot(){
+  const sid = selectedSlotId(); if(!sid) return toast("请选择槽位","bad");
+  const r = await api("DELETE",`/slots/${sid}`);
+  if (r.ok){ toast("已解绑并释放 "+sid,"ok"); await refreshSlots(); }
+  else toast("解绑失败："+(r.data.error?.message||r.status),"bad");
+}
+async function loadSlot(){
+  const sid = selectedSlotId(); if(!sid) return;
+  const r = await api("GET",`/slots/${sid}`);
+  document.getElementById("slot-dtb-link").href = `${API}/slots/${sid}/dtb`;
+  const s = r.data.slot;
+  document.getElementById("slot-summary").innerHTML =
+    `变更属性 <b>${s.changes.length}</b> · 保留区 <b>${s.reservations.length}</b> · 启用节点 <b>${s.effective.enabled_paths?.length||0}</b> · 禁用 <b class="err">${(s.effective.disabled_paths||[]).join(", ")||"无"}</b>`;
+  document.getElementById("order-out").textContent = JSON.stringify(s, null, 2);
+}
+function addStatusOp(){
+  const node=document.getElementById("op-status-node").value.trim();
+  const status=document.getElementById("op-status-value").value;
+  const o = readOrder(); o.operations.push({op:"set_status",node,status}); writeOrder(o);
+}
+function addResOp(){
+  const name=document.getElementById("op-res-name").value.trim();
+  const mode=document.getElementById("op-res-mode").value;
+  const start=parseInt(document.getElementById("op-res-start").value,0);
+  const size=parseInt(document.getElementById("op-res-size").value,0);
+  if(!name||!Number.isInteger(start)||!Number.isInteger(size)||size<=0) return toast("保留区参数无效","bad");
+  const o = readOrder(); o.operations.push({op:"put_reservation",name,mode,start,size}); writeOrder(o);
+}
+function readOrder(){ try { return JSON.parse(document.getElementById("order-json").value); } catch(e){ return {operations:[]}; } }
+function writeOrder(o){ document.getElementById("order-json").value = JSON.stringify(o,null,2); }
+function loadExampleOrder(){ document.getElementById("order-json").value = JSON.stringify({operations:[
+  {op:"set_status",node:"/soc@10000000/spi@10020000",status:"okay"},
+  {op:"set_property",node:"/soc@10000000/uart@10000000",name:"clock-frequency",value:{type:"u32",values:[100000000]}},
+  {op:"put_reservation",name:"dma-pool",mode:"shared",start:0x82000000,size:0x01000000},
+  {op:"put_reservation",name:"slot-carve",mode:"exclusive",start:0x84000000,size:0x00200000}
+]},null,2); }
+function clearOrder(){ document.getElementById("order-json").value = JSON.stringify({operations:[]},null,2); }
+async function submitOrder(dry){
+  const sid = selectedSlotId(); if(!sid) return toast("请先绑定/选择槽位","bad");
+  let payload; try { payload = JSON.parse(document.getElementById("order-json").value); }
+  catch(e){ return toast("订单 JSON 解析失败："+e.message,"bad"); }
+  const path = `/slots/${sid}/` + (dry?"dry-run":"orders");
+  const r = await api("POST", path, payload);
+  document.getElementById("order-out").textContent = JSON.stringify(r.data,null,2);
+  if (r.status===200){ toast(dry?"Dry-run 通过（未提交）":"订单已原子提交","ok"); await refreshSlots(); if(!dry) loadSlot(); }
+  else { toast("整单拒收："+(r.data.errors?.[0]?.code||r.data.error?.code||r.status),"bad"); }
+}
+async function loadBaseDetail(){
+  const bid = selectedBaseId(); if(!bid) return;
+  const r = await api("GET",`/bases/${bid}`);
+  document.getElementById("base-out").textContent = JSON.stringify(r.data, null, 2);
+}
+async function loadReservationMap(){
+  const bid = selectedBaseId(); if(!bid) return;
+  const r = await api("GET",`/bases/${bid}/reservations`);
+  document.getElementById("base-out").textContent = JSON.stringify(r.data,null,2);
+  if (r.data.conflicts?.length) toast("存在 "+r.data.conflicts.length+" 个冲突","bad");
+  else toast("跨槽保留区一致，无冲突","ok");
+}
+async function deleteBase(){
+  const bid = selectedBaseId(); if(!bid) return;
+  if (!confirm("确认删除底座 "+bid+"？若仍有绑定槽位将被拒绝。")) return;
+  const r = await api("DELETE",`/bases/${bid}`);
+  if (r.ok){ toast("底座已删除","ok"); await refreshBases(); await refreshSlots(); }
+  else { document.getElementById("base-out").textContent = JSON.stringify(r.data,null,2);
+         toast("删除被拒绝："+(r.data.error?.code||""),"bad"); }
+}
+init();
+</script>
+</body>
+</html>
