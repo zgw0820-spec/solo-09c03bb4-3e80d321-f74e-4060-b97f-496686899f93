@@ -4,10 +4,21 @@
 总线启停导致的地址冲突都会让下游拿到非法或冲突的设备树。本项目提供一个**零第三方依赖**
 （仅 Python 3.11 标准库）的设备树核验与槽位派生 HTTP 服务，并可用 **Docker Compose** 一键启动。
 
-- 内置 7 个确定性样本：1 个丰富合法底座（另附 1 个最小合法样本）+ 5 类坏样本。
+- 内置 7 个确定性 DTB 样本：1 个丰富合法底座（另附 1 个最小合法样本）+ 5 类坏样本。
+- 另内置 **8 个确定性 FIT `.itb` 样本**：完整合法包（gzip kernel + 未压缩 fdt + 可选 ramdisk，
+  全量 sha256）与最小合法包，外加坏魔数、越界重叠、摘要不符、解压超 64MiB 上限、坏 gzip、断尾 6 类坏包。
 - 校验头部与三个块（memory reservation / structure / strings）的对齐、越界、重叠；
   节点闭合；同级节点名唯一；属性名唯一；`phandle` 合法（u32 非 0）且全局唯一。
-- 所有诊断都带**绝对字节偏移 `offset` 与原因 `reason`**；校验/订单失败时**原状态不变**，
+- FIT `.itb` 核验：外部区起于 `align4(totalsize)`；`/images` 下 kernel、未压缩 fdt 与可选 ramdisk
+  的 `data-offset` 4 字节对齐、`data-size` 正长且区间不重叠/不越界；`compression` 仅 `none`/`gzip`
+  （gzip 流式计数、解压 ≤64MiB，不缓冲解压量）；`load` 为 1/2 单元；`hash@*` 的 sha256 对**存储载荷**逐一核验。
+- `.itb` 可入库、绑定到槽位、解绑与导出合成：绑定时 fdt 取**本槽派生 .dtb 长**、gzip 取**解压长**、
+  none 取原长计算无溢出装载区间，区间须互不重叠、落入启用 `/memory` 并避开其余启用 reg 与保留区；
+  绑定后该槽后续订单**同步重验**，冲突整单拒收、现态不变。
+- 导出 `.itb` 时把 fdt 换成本槽 `.dtb`，重算 `data-size`/`data-offset` 与 fdt 的 sha256，
+  重排外部区；kernel/ramdisk 原载荷逐字节保留，合成包立即重解析、重验通过才返回；
+  哈希用 `memoryview` 零拷贝、gzip 分块计数，工作集不随载荷或解压量增长。
+- 所有诊断都带**绝对字节偏移 `offset` 与原因 `reason`**；校验/订单/绑定失败时**原状态不变**，
   服务进程继续运行。
 - 按父节点 `#address-cells/#size-cells`（1 或 2 单元，缺省按 libfdt 约定为 1/1）
   解码子节点 `reg` 的正长、无溢出区间；节点自身与任一祖先 `status` 恰为 `disabled` 时停用。
@@ -56,7 +67,18 @@ python3 -m dtbsvc.cli export-samples ./samples # 把内置样本写成 .dtb 文�
 ### 测试
 
 ```bash
-python3 -m unittest tests.test_all -v   # 34 个用例：编解码/偏移/地址语义/导出保持/全 API 与冲突矩阵
+python3 -m unittest discover -s tests -v   # 60 个用例：DTB 编解码/偏移/地址语义/导出保持/全 API 冲突矩阵 + ITB 样本/仲裁/合成
+# 或只跑原 DTB 套件：python3 -m unittest tests.test_all -v   # 34 个用例
+# ITB 专项：     python3 -m unittest tests.test_itb -v       # 26 个用例
+```
+
+CLI 还支持 ITB：
+
+```bash
+python3 -m dtbsvc.cli itb-samples --json              # 列出内置 ITB 样本（含别名）
+python3 -m dtbsvc.cli check-samples                   # DTB + ITB 全部样本 CI 核验
+python3 -m dtbsvc.cli itb-validate path/to/x.itb      # 命令行核验 FIT 包（坏包退出码 2）
+python3 -m dtbsvc.cli export-itb-samples ./itb-samples # 把内置 ITB 样本写成 .itb 文件
 ```
 
 ## API 约定
@@ -71,8 +93,10 @@ python3 -m unittest tests.test_all -v   # 34 个用例：编解码/偏移/地址
   "errors": [ { "code": "shared_region_inconsistent", "offset": 1234, "reason": "...", "details": { } } ] }
 ```
 
-HTTP 状态：`200/201` 成功；`400` 请求格式错误；`404` 资源不存在；`409` 底座在用；
-`413` 体过大；`422` DTB 核验失败或订单冲突（`errors` 给出全部已收集问题）。
+HTTP 状态：`200/201` 成功；`400` 请求格式错误；`404` 资源不存在；`409` 底座在用（`base_in_use`）、
+ITB 在用（`itb_in_use`）或槽位已绑其它 ITB（`slot_itb_already_bound`）；`413` 体过大；
+`422` DTB/ITB 核验失败或订单/绑定冲突（`errors` 给出全部已收集问题，每条含 `code`、`reason`，
+布局类错误带绝对 `offset`）。
 
 ### 1. 内置样本
 
@@ -186,6 +210,96 @@ curl -s http://localhost:8000/api/v1/slots/slot-0/export | python3 -m json.tool 
 curl -X DELETE http://localhost:8000/api/v1/slots/slot-0         # 解绑释放
 ```
 
+### 5. 外部 FIT 包（.itb）入库、槽位绑定与合成导出
+
+`.itb` 是一棵 v17 FDT（FIT 树，含 `/images`）加**外部载荷区**。本服务约定外部区起于
+`align4(FIT 头 totalsize)`；每个镜像用 `data-offset`（相对外部区起点，4 字节对齐）+ 正长
+`data-size` 定位尾载荷。路由统一前缀 `/api/v1`，同时支持 `/itb`、`/fit` 等单数/别名前缀。
+
+内置 ITB 样本（`GET /api/v1/itbs/samples`，ID 支持别名，如 `fit-bad-hash` → `itb-bad-hash`）：
+
+| sample_id | 类别 | 预期主要诊断码 |
+|---|---|---|
+| `itb-valid` | 合法完整包：gzip kernel(解压 5376B) + 未压缩 `valid-minimal` fdt + raw ramdisk，三镜像 sha256 全过 | 无 |
+| `itb-valid-minimal` | 合法最小包：none kernel + fdt，无 ramdisk | 无 |
+| `itb-bad-magic` | FIT 容器魔数 offset 0 被改 | `bad_magic` @0 |
+| `itb-bad-range-overlap` | 补丁 data-offset/size 致 fdt 压 kernel、ramdisk 越 EOF | `itb_region_overlap`（交集偏移）、`itb_data_out_of_bounds` |
+| `itb-bad-hash` | ramdisk 载荷翻 1 字节、摘要未更新 | `itb_hash_mismatch`（偏移指向 hash `value`） |
+| `itb-bad-compression` | gzip 是 64MiB+4KiB 零的紧凑流（文件仅 ~65KiB） | `itb_compression_too_large` |
+| `itb-bad-gzip` | gzip 头合法但 deflate 流损坏 | `itb_bad_gzip`（偏移指向载荷起点） |
+| `itb-bad-truncated` | 截掉文件尾 48 字节，末载荷断尾 | `itb_payload_truncated`（offset=文件尾，details.missing） |
+
+无状态核验与入库（三种入参同 DTB）：
+
+```bash
+curl -s -X POST http://localhost:8000/api/v1/itbs/validate \
+  --data-binary @boot.itb -H 'Content-Type: application/octet-stream' | python3 -m json.tool
+curl -s -X POST http://localhost:8000/api/v1/itbs/validate -H 'Content-Type: application/json' \
+  -d '{"itb_sample_id":"itb-bad-hash"}'
+curl -s -X POST http://localhost:8000/api/v1/itbs \
+  -H 'Content-Type: application/json' -d '{"itb_sample_id":"itb-valid","name":"chassis-netboot"}'
+# multipart / 原始字节 / data_b64|data_hex 同样支持；坏包返回 422 itb_validation_failed 且不落库
+curl -s http://localhost:8000/api/v1/itbs                      # 列表（含 binding_count/in_use/bound_slots）
+curl -s http://localhost:8000/api/v1/itbs/<itb_id>             # 详情：外部布局/压缩/load/hash 逐项结果
+curl -OJ http://localhost:8000/api/v1/itbs/<itb_id>/itb        # 下载入库原始字节
+curl -X DELETE http://localhost:8000/api/v1/itbs/<itb_id>    # 在用 -> 409 itb_in_use（带 slot_ids）
+```
+
+绑定到槽位（两种等价写法）。绑定在候选状态上完成全部装载仲裁，任一错误返回 422
+`itb_binding_rejected` 且**不创建绑定**：
+
+```bash
+curl -s -X POST http://localhost:8000/api/v1/itbs/<itb_id>/bindings \
+  -H 'Content-Type: application/json' -d '{"slot_id":"slot-0"}'
+curl -s -X POST http://localhost:8000/api/v1/slots/slot-0/itb \
+  -H 'Content-Type: application/json' -d '{"itb_id":"<itb_id>"}'
+curl -s http://localhost:8000/api/v1/slots/slot-0/itb-binding  # 装载区间仲裁视图
+curl -s http://localhost:8000/api/v1/itbs/<itb_id>/bindings    # 该包的全部绑定
+```
+
+仲裁规则（区间均为半开 `[load, load+effective_size)`，偏移/原因齐全）：
+
+1. 有效长度：`fdt` = **本槽当前派生 .dtb 字节数**（不是包内占位 fdt 长度）；
+   `compression=gzip` 的 kernel/ramdisk = 流式解压计数（入库时一次算好，分块、上限 64MiB）；
+   `none` = `data-size` 原长。
+2. `load` 1 单元按 u32、2 单元按 u64 解码；`load+len` 超出寻址宽度 → `itb_load_overflow`。
+3. 三个镜像（及任何带 load 的镜像）区间**两两不重叠** → `itb_image_load_overlap`。
+4. 每个区间必须包含在槽位派生树启用的 `/memory` reg 并集内，否则 `itb_load_outside_memory`
+   （无启用 memory 时 `itb_load_no_memory`）。
+5. 不得与其余**启用节点 reg** 重叠 → `itb_load_overlaps_node_reg`（带节点路径与 reg 偏移）。
+6. 不得与保留区重叠：覆盖本槽候选保留区（订单未提交也按候选重验）及同底座其余槽已提交保留区
+   → `itb_load_overlaps_reservation`（带 owner slot 与区间）。
+
+**后续订单同步重验**：对已绑定 ITB 的槽提交订单时，订单先在候选副本上渲染派生 DTB，
+并用候选 fdt 长度/候选保留区重跑上述全部 ITB 规则；任何冲突与 DTB/保留区/跨槽错误一起整单拒收，
+槽位变更、保留区与 ITB 绑定均保持现状（dry-run 同样预检但不提交）。
+
+解绑与释放：
+
+```bash
+curl -X DELETE http://localhost:8000/api/v1/slots/slot-0/itb          # 仅解绑 ITB，槽位保留
+curl -X DELETE http://localhost:8000/api/v1/itbs/<itb_id>/bindings/slot-0
+curl -X DELETE http://localhost:8000/api/v1/slots/slot-0              # 删槽一并释放 ITB 绑定
+# 仍有绑定的 ITB 删除 -> 409 itb_in_use；全部解绑后 DELETE /itbs/<id> -> 200
+```
+
+合成导出（核心）：
+
+```bash
+curl -OJ http://localhost:8000/api/v1/slots/slot-0/itb               # 合成 .itb 二进制
+curl -s http://localhost:8000/api/v1/slots/slot-0/itb/export \
+  | python3 -c "import sys,json;r=json.load(sys.stdin);print(r['verified'],r['size'],r['sha256'])"
+```
+
+导出器以入库原包为基础：用字节保持重写器更新 fdt 节点的 `data-size`、重排后各镜像的
+`data-offset`（按原偏移顺序 4 字节对齐重排外部区，属性值保持原编码宽度）以及 fdt 各
+`hash@*` 的 sha256 `value`；fdt 载荷换成本槽派生 `.dtb`；kernel/ramdisk 原始载荷与 FIT 树中
+所有未改 token 跨度原样保留。合成结果立即 `parse_itb` 全量重验（容器三块、对齐、重叠、
+压缩、全部 sha256），`/itb/export` 返回 `verified:true` 与 `data_b64`；字节确定、可重复导出。
+下载响应带 `X-ITB-Sha256`。内存策略：ITB 原字节只存一份；哈希走 `memoryview` 零拷贝切片，
+gzip 按 64KiB 压缩块 + 1MiB 输出上限分块计数，超大载荷（测试用 4MiB ramdisk）不会让服务内存
+随载荷或解压量线性增长。
+
 ## 内置样本底座的地址布局（用于手工验证）
 
 `valid-v17`（根 `#address-cells=<2> #size-cells=<2>`）：
@@ -209,13 +323,18 @@ curl -X DELETE http://localhost:8000/api/v1/slots/slot-0         # 解绑释放
 dtbsvc/
   dtbformat.py  FDT 常量/大端编解码、值描述符、声明式 Builder、块装配、字节保持重写导出器
   dtbparse.py   韧性解析器 + 头/三块校验 + 闭合/命名/phandle 校验 + reg 地址图与启用判定
-  samples.py    7 个确定性内置样本（含 5 类坏包，偏移固定可复现）
-  engine.py     内存 Store、底座/槽位生命周期、候选态原子订单、跨槽冲突仲裁、视图序列化
+  fit.py        FIT .itb 解析/核验：外部区布局、data-offset/size、gzip 分块计数与 64MiB 上限、
+                1/2 单元 load、hash@* sha256 核验、fdt 替换/偏移重排/摘要更新的合成与重验
+  samples.py    7 个确定性内置 DTB 样本（含 5 类坏包，偏移固定可复现）
+  itbsamples.py 8 个确定性内置 ITB 样本（合法 ×2 + 6 类坏包，含紧凑构造的超 64MiB gzip）
+  engine.py     内存 Store、底座/槽位/ITB 生命周期、候选态原子订单、跨槽冲突仲裁、ITB 装载仲裁
   api.py        stdlib ThreadingHTTPServer 路由、JSON/原始字节/multipart、错误契约、/ui 控制台
-  cli.py        serve / validate / samples / export-samples / check-samples
-  web/index.html 无外部依赖的单页核验控制台
+  cli.py        serve / validate / samples / export-samples / check-samples / itb-validate /
+                itb-samples / export-itb-samples
+  web/index.html 无外部依赖的单页核验控制台（含 ITB 入库/绑定/导出卡片）
 tests/test_all.py  34 个 unittest（含真实 HTTP 服务器与完整冲突矩阵）
-scripts/smoke.py   对运行中服务的端到端冒烟
+tests/test_itb.py  26 个 ITB 专项 unittest（样本码/偏移、仲裁矩阵、原子重验、合成保持、HTTP 全流程与别名）
+scripts/smoke.py   对运行中服务的端到端冒烟（DTB + ITB 全链路）
 Dockerfile / docker-compose.yml / .dockerignore / requirements.txt
 ```
 

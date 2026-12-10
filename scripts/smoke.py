@@ -122,6 +122,72 @@ def main() -> int:
     st, rep = call("POST", "/validate", raw=dtb, ctype="application/octet-stream")
     check("exported dtb validates", st == 200 and rep.get("ok") is True, str(rep)[:300])
 
+    # ---- ITB / FIT external package flow ----------------------------------
+    st, samples = call("GET", "/itbs/samples")
+    itb_ids = {s["id"] for s in samples.get("samples", [])}
+    check("ITB sample catalog (valid + 5 bad categories)", st == 200 and {
+        "itb-valid", "itb-bad-magic", "itb-bad-range-overlap", "itb-bad-hash",
+        "itb-bad-compression", "itb-bad-truncated"} <= itb_ids, str(sorted(itb_ids)))
+
+    for sid, code in (("itb-bad-magic", "bad_magic"),
+                      ("itb-bad-range-overlap", "itb_region_overlap"),
+                      ("itb-bad-hash", "itb_hash_mismatch"),
+                      ("itb-bad-compression", "itb_compression_too_large"),
+                      ("itb-bad-truncated", "itb_payload_truncated")):
+        st, rep = call("GET", f"/itbs/samples/{sid}/report")
+        codes = [e["code"] for e in rep.get("errors", [])]
+        offsets = all(isinstance(e.get("offset"), int) for e in rep.get("errors", []))
+        check(f"itb sample {sid} -> {code} with offset",
+              st == 200 and code in codes and offsets, str(codes))
+
+    st, r = call("POST", "/itbs", {"itb_sample_id": "itb-valid", "name": "smoke-itb"})
+    check("ingest valid itb", st == 201 and r.get("ok"), str(r)[:200])
+    iid = r["itb"]["id"]
+
+    st, r = call("POST", "/itbs", {"itb_sample_id": "itb-bad-hash"})
+    check("bad itb ingestion rejected (422, no store)",
+          st == 422 and r.get("error", {}).get("code") == "itb_validation_failed"
+          and "itb_hash_mismatch" in [e["code"] for e in r.get("errors", [])])
+
+    check("bind smoke-itb-slot to chassis base",
+          call("POST", f"/bases/{bid}/slots", {"slot_id": "smoke-itb-slot"})[0] == 201)
+    st, r = call("POST", f"/itbs/{iid}/bindings", {"slot_id": "smoke-itb-slot"})
+    check("bind itb to slot; load layout arbitrated clean",
+          st == 201 and r.get("binding", {}).get("analysis", {}).get("error_codes") == [],
+          str(r)[:300])
+
+    st, itb = call("GET", "/slots/smoke-itb-slot/itb")
+    check("export synthesized itb binary",
+          st == 200 and isinstance(itb, bytes) and itb[:4] == bytes.fromhex("d00dfeed"),
+          f"status={st}")
+    st, rep = call("POST", "/itbs/validate", raw=itb, ctype="application/octet-stream")
+    check("synthesized itb re-validates with all hashes",
+          st == 200 and rep.get("ok") is True, str(rep)[:300])
+
+    st, ex = call("GET", "/slots/smoke-itb-slot/itb/export")
+    check("itb JSON export reports verified + matching size",
+          st == 200 and ex.get("verified") is True and ex.get("size") == len(itb)
+          and bool(ex.get("data_b64")), str(ex)[:200])
+
+    st, r = call("POST", "/slots/smoke-itb-slot/orders",
+                 {"operations": [{"op": "put_reservation", "name": "itb-fdt-guard",
+                                   "mode": "shared", "start": 0x86000000, "size": 0x1000}]})
+    check("order overlapping bound itb fdt load rejected atomically",
+          st == 422 and "itb_load_overlaps_reservation" in [e["code"] for e in r.get("errors", [])],
+          str(r)[:300])
+    st, sr = call("GET", "/slots/smoke-itb-slot")
+    check("rejected itb order left state unchanged",
+          sr.get("slot", {}).get("order_count") == 0
+          and not sr.get("slot", {}).get("reservations"), str(sr)[:200])
+
+    st, r = call("DELETE", f"/itbs/{iid}")
+    check("in-use itb deletion blocked (409 itb_in_use)",
+          st == 409 and r.get("error", {}).get("code") == "itb_in_use", str(r)[:200])
+    check("unbind itb from slot", call("DELETE", "/slots/smoke-itb-slot/itb")[0] == 200)
+    check("itb deleted after unbind", call("DELETE", f"/itbs/{iid}")[0] == 200)
+    check("unbind smoke-itb-slot (cascade releases)",
+          call("DELETE", "/slots/smoke-itb-slot")[0] == 200)
+
     st, r = call("DELETE", f"/bases/{bid}")
     check("in-use base deletion blocked (409)", st == 409 and r.get("error", {}).get("code") == "base_in_use")
 

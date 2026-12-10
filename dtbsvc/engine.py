@@ -34,6 +34,7 @@ from .dtbparse import (
     merge_intervals,
     parse_document,
 )
+from .fit import FitReport, ROLE_FDT, parse_itb
 
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 U64_MAX = (1 << 64) - 1
@@ -119,12 +120,51 @@ class Slot:
     reservations: Dict[str, Reservation] = field(default_factory=dict)
     order_count: int = 0
     last_order_at: Optional[str] = None
+    itb_id: Optional[str] = None
+    itb_bound_at: Optional[str] = None
+
+
+@dataclass
+class Itb:
+    id: str
+    name: str
+    data: bytes
+    report: FitReport
+    source: str
+    sample_id: Optional[str]
+    created_at: str
+    sha256: str
 
 
 class ValidationRejected(Exception):
     def __init__(self, errors: List[Dict[str, Any]]):
         self.errors = errors
         super().__init__(f"DTB validation failed with {len(errors)} diagnostic(s)")
+
+
+class ItbValidationRejected(Exception):
+    def __init__(self, errors: List[Dict[str, Any]]):
+        self.errors = errors
+        super().__init__(f"FIT/ITB validation failed with {len(errors)} diagnostic(s)")
+
+
+class ItbBindingRejected(Exception):
+    def __init__(self, errors: List[Dict[str, Any]]):
+        self.errors = errors
+        super().__init__(f"ITB-slot binding rejected with {len(errors)} error(s)")
+
+
+class ItbInUse(Exception):
+    def __init__(self, itb_id: str, slot_ids: List[str]):
+        self.itb_id = itb_id
+        self.slot_ids = slot_ids
+        super().__init__(f"itb {itb_id} is bound to slots {slot_ids}")
+
+
+class SlotItbAlreadyBound(Exception):
+    def __init__(self, slot_id: str, itb_id: str):
+        self.slot_id, self.itb_id = slot_id, itb_id
+        super().__init__(f"slot {slot_id} is already bound to itb {itb_id}; unbind first")
 
 
 class NotFound(Exception):
@@ -151,6 +191,7 @@ class Store:
         self.lock = threading.RLock()
         self.bases: Dict[str, Base] = {}
         self.slots: Dict[str, Slot] = {}
+        self.itbs: Dict[str, Itb] = {}
 
     # ------------------------------------------------------------------ bases
     def add_base(self, name: str, data: bytes, source: str, sample_id: Optional[str] = None) -> Base:
@@ -221,11 +262,106 @@ class Store:
     def unbind_slot(self, slot_id: str) -> Slot:
         with self.lock:
             slot = self.get_slot(slot_id)
+            # Removing the slot releases its ITB binding together with it.
+            slot.itb_id = None
             del self.slots[slot_id]
             return slot
 
     def slots_for_base(self, base_id: str) -> List[Slot]:
         return [s for s in self.slots.values() if s.base_id == base_id]
+
+    # ------------------------------------------------------------------ itbs
+    def add_itb(self, name: str, data: bytes, source: str,
+                sample_id: Optional[str] = None) -> Itb:
+        report = parse_itb(data)
+        if not report.ok:
+            raise ItbValidationRejected([d.to_dict() for d in report.errors])
+        with self.lock:
+            itb = Itb(
+                id=new_id("itb"),
+                name=name or sample_id or "uploaded-itb",
+                data=bytes(data),
+                report=report,
+                source=source,
+                sample_id=sample_id,
+                created_at=utc_now_iso(),
+                sha256=hashlib.sha256(data).hexdigest(),
+            )
+            self.itbs[itb.id] = itb
+            return itb
+
+    def get_itb(self, itb_id: str) -> Itb:
+        itb = self.itbs.get(itb_id)
+        if itb is None:
+            raise NotFound("itb", itb_id)
+        return itb
+
+    def list_itbs(self) -> List[Itb]:
+        with self.lock:
+            return [self.itbs[k] for k in sorted(self.itbs)]
+
+    def delete_itb(self, itb_id: str) -> None:
+        with self.lock:
+            self.get_itb(itb_id)
+            users = [s.id for s in self.slots.values() if s.itb_id == itb_id]
+            if users:
+                raise ItbInUse(itb_id, sorted(users))
+            del self.itbs[itb_id]
+
+    def slots_bound_to_itb(self, itb_id: str) -> List[Slot]:
+        return [s for s in self.slots.values() if s.itb_id == itb_id]
+
+    def bind_slot_itb(self, itb_id: str, slot_id: str) -> Tuple[Slot, Dict[str, Any]]:
+        """Bind a validated ITB to a slot after full load-layout arbitration.
+
+        The binding is atomic: any validation conflict raises
+        :class:`ItbBindingRejected` and neither the slot nor the store
+        changes.  Binding the same ITB to the same slot is idempotent.
+        """
+        with self.lock:
+            itb = self.get_itb(itb_id)
+            slot = self.get_slot(slot_id)
+            if slot.itb_id is not None and slot.itb_id != itb_id:
+                raise SlotItbAlreadyBound(slot.id, slot.itb_id)
+            base = self.get_base(slot.base_id)
+            derived = render_derived(base.doc, slot.changes)
+            derived_doc = parse_document(derived)
+            errors, analysis = evaluate_itb_binding(
+                itb, slot, base, derived, derived_doc, slot.reservations)
+            if errors:
+                raise ItbBindingRejected(errors)
+            if slot.itb_id is None:
+                slot.itb_id = itb_id
+                slot.itb_bound_at = utc_now_iso()
+            analysis["bound"] = True
+            analysis["itb_id"] = itb_id
+            analysis["slot_id"] = slot.id
+            return slot, analysis
+
+    def unbind_slot_itb(self, slot_id: str) -> Slot:
+        with self.lock:
+            slot = self.get_slot(slot_id)
+            slot.itb_id = None
+            slot.itb_bound_at = None
+            return slot
+
+    def itb_binding_view(self, slot: Slot) -> Optional[Dict[str, Any]]:
+        if not slot.itb_id:
+            return None
+        itb = self.get_itb(slot.itb_id)
+        base = self.get_base(slot.base_id)
+        derived = render_derived(base.doc, slot.changes)
+        derived_doc = parse_document(derived)
+        _errors, analysis = evaluate_itb_binding(
+            itb, slot, base, derived, derived_doc, slot.reservations)
+        analysis["itb_id"] = itb.id
+        analysis["itb_name"] = itb.name
+        analysis["itb_sha256"] = itb.sha256
+        analysis["itb_size"] = len(itb.data)
+        analysis["slot_id"] = slot.id
+        analysis["export"] = f"/api/v1/slots/{slot.id}/itb"
+        analysis["export_json"] = f"/api/v1/slots/{slot.id}/itb/export"
+        return analysis
 
     # ------------------------------------------------------------------ order
     def submit_order(self, slot_id: str, operations: List[Dict[str, Any]], dry_run: bool = False) -> Dict[str, Any]:
@@ -525,6 +661,190 @@ def _pair_conflict(r: Reservation, slot_a: str, q: Reservation, slot_b: str) -> 
     return None
 
 
+# ---------------------------------------------------------------------------
+# ITB <-> slot load-layout arbitration
+# ---------------------------------------------------------------------------
+
+
+def evaluate_itb_binding(
+    itb: Itb,
+    slot: Slot,
+    base: Base,
+    derived_bytes: bytes,
+    derived_doc: Optional[DtbDocument],
+    reservations: Dict[str, Reservation],
+    store: Optional["Store"] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Check an ITB's decompressed/load layout against a slot's derived tree.
+
+    Interval lengths follow the platform rule: the ``fdt`` image takes the
+    *current slot-derived .dtb* length; ``gzip`` images take their bounded
+    decompressed length (computed once at ingestion); ``none`` images take
+    their declared ``data-size``.  Every interval must be overflow-free,
+    pairwise disjoint, contained in an enabled ``/memory`` reg union and
+    clear of every other enabled node reg and of the reservation regions
+    (the applying slot's candidate set plus committed regions of sibling
+    slots on the same base).
+    """
+    errors: List[Dict[str, Any]] = []
+    report: FitReport = itb.report
+
+    if derived_doc is None or not derived_doc.ok:
+        if derived_doc is not None:
+            for d in derived_doc.errors:
+                errors.append({
+                    "code": "derived_tree_invalid",
+                    "reason": f"slot derived DTB is invalid while checking ITB binding: {d.reason}",
+                    "offset": d.offset,
+                    "details": d.details,
+                })
+        analysis: Dict[str, Any] = {"itb_id": itb.id, "images": []}
+        return errors, analysis
+
+    am = build_address_map(derived_doc)
+    for d in am.diagnostics:
+        errors.append(d.to_dict())
+
+    memory_union = merge_intervals(am.memory_intervals)
+    memory_info = [i.to_dict() for i in am.memory_intervals]
+    if not am.memory_intervals:
+        errors.append({
+            "code": "itb_load_no_memory",
+            "reason": "the slot-derived tree has no enabled /memory reg interval; "
+                      "ITB image load addresses cannot be placed",
+            "details": {"enabled_paths": am.enabled_paths},
+        })
+
+    # Reservation regions that the boot images must avoid.  The applying
+    # slot contributes its candidate (possibly uncommitted) set; sibling
+    # slots contribute their committed regions for chassis-wide safety.
+    res_regions: List[Tuple[str, str, str, Reservation]] = [
+        (slot.id, r.name, r.mode, r) for r in reservations.values()
+    ]
+    if store is not None:
+        for other in store.slots.values():
+            if other.base_id == base.id and other.id != slot.id:
+                for r in other.reservations.values():
+                    res_regions.append((other.id, r.name, r.mode, r))
+
+    fdt_len = len(derived_bytes)
+    image_ivs: List[Tuple[Any, int, int]] = []  # (FitImage, start, end)
+    image_views: List[Dict[str, Any]] = []
+
+    for im in report.images:
+        if im.load is None or im.load_cells is None:
+            continue  # ingestion already reported itb_load_missing/bad width
+        if im.role == ROLE_FDT:
+            eff_len = fdt_len
+            length_source = "slot-dtb"
+        elif im.compression == "gzip" and im.decompressed_size is not None:
+            eff_len = im.decompressed_size
+            length_source = "gzip-decompressed"
+        elif im.effective_size is not None:
+            eff_len = im.effective_size
+            length_source = "stored-size"
+        else:
+            continue
+
+        load = im.load
+        end = load + eff_len
+        width_limit = 1 << (32 * im.load_cells)
+        if end > width_limit or end > (1 << 64):
+            errors.append({
+                "code": "itb_load_overflow",
+                "reason": f"ITB image {im.node_path} load=0x{load:x} plus effective length "
+                          f"{eff_len} ({length_source}) ends at 0x{end:x}, overflowing the "
+                          f"{32 * im.load_cells}-bit load address space (limit 0x{width_limit:x})",
+                "offset": im.load_value_offset,
+                "details": {"image": im.node_path, "load": load, "effective_size": eff_len,
+                            "length_source": length_source, "end": end,
+                            "load_cells": im.load_cells},
+            })
+            continue
+
+        image_ivs.append((im, load, end))
+        image_views.append({
+            "path": im.node_path, "role": im.role, "node": im.node_name,
+            "load": load, "load_cells": im.load_cells,
+            "effective_size": eff_len, "length_source": length_source,
+            "compression": im.compression,
+            "stored_size": im.stored_size,
+            "decompressed_size": im.decompressed_size,
+            "interval": {"start": load, "end": end,
+                         "start_hex": f"0x{load:x}", "end_hex": f"0x{end:x}"},
+            "load_offset": im.load_value_offset,
+        })
+
+        if memory_union and not contained_in_union(load, end, memory_union):
+            errors.append({
+                "code": "itb_load_outside_memory",
+                "reason": f"ITB image {im.node_path} load interval [{load:#x}, {end:#x}) "
+                          f"(length {eff_len}, {length_source}) is not contained in an enabled "
+                          f"/memory reg union {[(f'{a:#x}', f'{b:#x}') for a, b in memory_union]} "
+                          "of the slot-derived DTB",
+                "offset": im.load_value_offset,
+                "details": {"image": im.node_path,
+                            "interval": [load, end], "length_source": length_source,
+                            "memory": memory_info},
+            })
+
+        for iv in am.other_intervals():
+            if intervals_overlap(load, end, iv.address, iv.end):
+                errors.append({
+                    "code": "itb_load_overlaps_node_reg",
+                    "reason": f"ITB image {im.node_path} load interval [{load:#x}, {end:#x}) "
+                              f"overlaps enabled node {iv.path} reg [{iv.address:#x}, {iv.end:#x})",
+                    "offset": iv.offset,
+                    "details": {"image": im.node_path,
+                                "interval": [load, end], "node": iv.to_dict()},
+                })
+
+        for owner, rname, mode, r in res_regions:
+            if intervals_overlap(load, end, r.start, r.end):
+                errors.append({
+                    "code": "itb_load_overlaps_reservation",
+                    "reason": f"ITB image {im.node_path} load interval [{load:#x}, {end:#x}) "
+                              f"overlaps reservation {rname!r} ({mode}) of slot {owner} "
+                              f"[{r.start:#x}, {r.end:#x})",
+                    "offset": im.load_value_offset,
+                    "details": {"image": im.node_path, "interval": [load, end],
+                                "reservation_owner": owner,
+                                "reservation": r.to_dict()},
+                })
+
+    # Pairwise image load intervals must be disjoint.
+    for i in range(len(image_ivs)):
+        for j in range(i + 1, len(image_ivs)):
+            a, sa, ea = image_ivs[i]
+            b, sb, eb = image_ivs[j]
+            if intervals_overlap(sa, ea, sb, eb):
+                lo, hi = max(sa, sb), min(ea, eb)
+                errors.append({
+                    "code": "itb_image_load_overlap",
+                    "reason": f"ITB load intervals overlap at [{lo:#x}, {hi:#x}): "
+                              f"{a.node_path} [{sa:#x}, {ea:#x}) vs {b.node_path} [{sb:#x}, {eb:#x})",
+                    "offset": a.load_value_offset,
+                    "details": {"overlap": [lo, hi],
+                                "a": {"image": a.node_path, "interval": [sa, ea]},
+                                "b": {"image": b.node_path, "interval": [sb, eb]}},
+                })
+
+    analysis = {
+        "itb_id": itb.id,
+        "itb_name": itb.name,
+        "ext_start": report.ext_start,
+        "totalsize": report.totalsize,
+        "fdt_slot_dtb_length": fdt_len,
+        "images": image_views,
+        "memory_intervals": memory_info,
+        "reservation_regions": [
+            {"slot_id": owner, **r.to_dict()} for owner, _n, _m, r in res_regions
+        ],
+        "error_codes": [e["code"] for e in errors],
+    }
+    return errors, analysis
+
+
 def _process_order(
     store: Store,
     slot: Slot,
@@ -558,6 +878,22 @@ def _process_order(
                 tree_errors, analysis = _check_reservations_against_tree(derived_doc, candidate_res)
                 semantic_errors.extend(tree_errors)
                 semantic_errors.extend(_check_cross_slot(store, base.id, slot.id, candidate_res))
+                # A slot with a bound ITB must re-run the load-layout arbitration
+                # against the *candidate* derived DTB (its fdt length and the
+                # candidate reservations may have changed).
+                if slot.itb_id:
+                    bound_itb = store.itbs.get(slot.itb_id)
+                    if bound_itb is None:
+                        semantic_errors.append({
+                            "code": "itb_resource_missing",
+                            "reason": f"slot {slot.id} references ITB {slot.itb_id} which no longer exists",
+                        })
+                    else:
+                        itb_errors, itb_analysis = evaluate_itb_binding(
+                            bound_itb, slot, base, derived_bytes, derived_doc,
+                            candidate_res, store)
+                        semantic_errors.extend(itb_errors)
+                        analysis["itb_binding"] = itb_analysis
         except Exception as exc:  # defensive: engine bug must not kill server
             semantic_errors.append({"code": "order_processing_error",
                                    "reason": f"{type(exc).__name__}: {exc}"})
@@ -578,6 +914,7 @@ def _process_order(
         "dry_run": dry_run,
         "applied": applied,
         "slot": slot_view(slot, base, analysis_if_available=analysis, derived_doc=derived_doc),
+        "itb_binding": analysis.get("itb_binding"),
         "derived": {
             "size": len(derived_bytes or b""),
             "sha256": hashlib.sha256(derived_bytes or b"").hexdigest(),
@@ -734,7 +1071,10 @@ def slot_view(slot: Slot, base: Base, analysis_if_available: Optional[Dict[str, 
         "changes": changes_view,
         "reservations": [slot.reservations[k].to_dict() for k in sorted(slot.reservations)],
         "effective": analysis,
+        "itb_id": slot.itb_id,
+        "itb_bound_at": slot.itb_bound_at,
         "dtb_download": f"/api/v1/slots/{slot.id}/dtb",
+        "itb_download": (f"/api/v1/slots/{slot.id}/itb" if slot.itb_id else None),
     }
 
 

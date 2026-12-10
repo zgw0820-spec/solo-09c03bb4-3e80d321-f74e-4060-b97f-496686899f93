@@ -11,6 +11,8 @@ from typing import List, Optional
 
 from . import __version__
 from .api import MAX_BODY_DEFAULT_MB, create_server, validation_report
+from .fit import parse_itb
+from .itbsamples import list_itb_samples, verify_itb_samples
 from .samples import list_samples, sample_bytes, sample_catalog, verify_builtin_samples
 
 
@@ -71,8 +73,8 @@ def _cmd_export_samples(args: argparse.Namespace) -> int:
 
 
 def _cmd_check_samples(args: argparse.Namespace) -> int:
-    result = verify_builtin_samples()
     ok = True
+    result = verify_builtin_samples()
     for sid, r in result.items():
         status = "PASS" if r["has_expected"] and (
             (sid.startswith("valid") and r["ok"]) or (not sid.startswith("valid") and not r["ok"])
@@ -80,7 +82,64 @@ def _cmd_check_samples(args: argparse.Namespace) -> int:
         if status == "FAIL":
             ok = False
         print(f"{status} {sid:28s} ok={r['ok']!s:5s} codes={r['codes']}")
+    itb_result = verify_itb_samples()
+    for sid, r in itb_result.items():
+        status = "PASS" if r["has_expected"] and (
+            (sid.startswith("itb-valid") and r["ok"])
+            or (not sid.startswith("itb-valid") and not r["ok"])) else "FAIL"
+        if status == "FAIL":
+            ok = False
+        print(f"{status} {sid:28s} ok={r['ok']!s:5s} codes={r['codes']}")
     return 0 if ok else 1
+
+
+def _cmd_itb_validate(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    data = path.read_bytes()
+    report = parse_itb(data)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(f"file: {path} ({len(data)} bytes)")
+        print(f"valid ITB: {report.ok}  errors: {len(report.errors)}  "
+              f"warnings: {len(report.warnings)}  ext_start: {report.ext_start}")
+        for im in report.images:
+            iv = im.interval()
+            iv_txt = f" load=[{iv[0]:#x},{iv[1]:#x})" if iv else ""
+            print(f"  image {im.role:8s} {im.node_path:24s} off={im.data_offset} "
+                  f"size={im.data_size} comp={im.compression} eff={im.effective_size}{iv_txt}")
+            for h in im.hashes:
+                if h.algo == "sha256":
+                    print(f"    hash {h.node_path}: {'OK' if h.ok else 'MISMATCH/FAIL'}")
+        for d in report.errors:
+            off = d.offset
+            print(f"  [error] {d.code} @offset={off if off is not None else '-'}: {d.reason}")
+        for d in report.warnings:
+            off = d.offset
+            print(f"  [warn ] {d.code} @offset={off if off is not None else '-'}: {d.reason}")
+    return 0 if report.ok else 2
+
+
+def _cmd_itb_samples(args: argparse.Namespace) -> int:
+    if args.json:
+        from .itbsamples import itb_sample_catalog
+        print(json.dumps({"samples": itb_sample_catalog()}, ensure_ascii=False, indent=2))
+    else:
+        for s in list_itb_samples():
+            print(f"{s.id:28s} [{s.category:18s}] {s.title}")
+            print(f"{'':30s} aliases={','.join(s.aliases) or '-'}")
+            print(f"{'':30s} expected: {','.join(s.expected_codes) or 'valid (no errors)'}")
+    return 0
+
+
+def _cmd_export_itb_samples(args: argparse.Namespace) -> int:
+    out = Path(args.dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for s in list_itb_samples():
+        p = out / f"{s.id}.itb"
+        p.write_bytes(s.bytes())
+        print(f"wrote {p} ({p.stat().st_size} bytes)")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,8 +166,21 @@ def build_parser() -> argparse.ArgumentParser:
     ep.add_argument("dir")
     ep.set_defaults(func=_cmd_export_samples)
 
-    cp = sub.add_parser("check-samples", help="run validator over built-in samples")
+    cp = sub.add_parser("check-samples", help="run validator over built-in DTB + ITB samples")
     cp.set_defaults(func=_cmd_check_samples)
+
+    ivp = sub.add_parser("itb-validate", help="validate a .itb FIT file and print offset diagnostics")
+    ivp.add_argument("file")
+    ivp.add_argument("--json", action="store_true")
+    ivp.set_defaults(func=_cmd_itb_validate)
+
+    isp = sub.add_parser("itb-samples", help="list built-in ITB/FIT samples")
+    isp.add_argument("--json", action="store_true")
+    isp.set_defaults(func=_cmd_itb_samples)
+
+    eip = sub.add_parser("export-itb-samples", help="write all built-in ITB samples as .itb files")
+    eip.add_argument("dir")
+    eip.set_defaults(func=_cmd_export_itb_samples)
     return p
 
 

@@ -116,6 +116,38 @@
       </div>
       <div id="slot-summary" class="muted" style="margin-top:8px"></div>
     </section>
+
+    <section class="card">
+      <h2><span class="n">4</span> 外部 FIT 引导包（.itb）</h2>
+      <div class="row">
+        <select id="itb-sample-select" style="flex:1"></select>
+        <button class="small ghost" onclick="reportItbSample()">校验报告</button>
+        <a id="itb-sample-download" href="#" target="_blank"><button class="small ghost" type="button">样本下载</button></a>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button onclick="createItbFromSample()">用选中 ITB 样本入库</button>
+      </div>
+      <label>或上传 .itb 入库（完整核验通过才落库；坏包 422 且状态不变）</label>
+      <input type="file" id="itb-file" accept=".itb,application/octet-stream">
+      <button onclick="createItbFromUpload()">上传并入库</button>
+      <hr style="border:none;border-top:1px solid var(--line);margin:12px 0">
+      <div class="row">
+        <select id="itb-select" style="flex:1"></select>
+        <button class="small ghost" onclick="refreshItbs()">刷新</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button onclick="bindSelectedItb()">绑定到当前槽位</button>
+        <button class="small ghost" onclick="loadItbDetail()">详情/布局</button>
+        <a id="itb-original-link" href="#" target="_blank"><button class="small ghost" type="button">下载原始 .itb</button></a>
+        <button class="small danger" onclick="deleteSelectedItb()">删除（在用拒绝）</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <a id="slot-itb-link" href="#" target="_blank"><button class="ghost" type="button">导出该槽合成 .itb（换 fdt/更新摘要偏移）</button></a>
+        <button class="small ghost" onclick="loadSlotItbBinding()">绑定仲裁视图</button>
+        <button class="small danger" onclick="unbindSlotItb()">解绑 ITB</button>
+      </div>
+      <pre class="out" id="itb-out" style="margin-top:10px;max-height:300px">ITB 入库、绑定与合成导出结果将显示在这里。</pre>
+    </section>
   </div>
 
   <!-- ============================ RIGHT COLUMN =========================== -->
@@ -178,7 +210,7 @@
 <script>
 const API = "/api/v1";
 let selectedSample = "valid-v17";
-let bases = [], slots = [];
+let bases = [], slots = [], itbSamples = [], itbs = [];
 
 function toast(msg, kind="") {
   const t = document.getElementById("toast");
@@ -241,6 +273,92 @@ async function init() {
     {op:"put_reservation",name:"dma-pool",mode:"shared",start:0x82000000,size:0x01000000}
   ]}, null, 2);
   await refreshBases(); await refreshSlots();
+  await refreshItbSamples(); await refreshItbs();
+}
+
+// ---------------- ITB / FIT console ---------------------------------------
+async function refreshItbSamples(){
+  const r = await api("GET","/itbs/samples");
+  itbSamples = r.data.samples || [];
+  const sel = document.getElementById("itb-sample-select");
+  const cur = sel.value;
+  sel.innerHTML = itbSamples.map(s=>`<option value="${s.id}">${s.id} · ${s.category}${s.expected_codes.length? " · "+s.expected_codes.join(",") : " · valid"}</option>`).join("");
+  if (cur) sel.value = cur;
+  const sid = sel.value || (itbSamples[0] && itbSamples[0].id);
+  document.getElementById("itb-sample-download").href = sid ? `${API}/itbs/samples/${sid}/itb` : "#";
+  sel.onchange = ()=>{ document.getElementById("itb-sample-download").href = `${API}/itbs/samples/${sel.value}/itb`; };
+}
+async function reportItbSample(){
+  const sid = document.getElementById("itb-sample-select").value;
+  const r = await api("GET",`/itbs/samples/${sid}/report`);
+  const out = document.getElementById("itb-out");
+  out.textContent = JSON.stringify(r.data, null, 2);
+  if (r.data.ok) toast("ITB 样本 "+sid+" 校验通过","ok");
+  else toast("ITB 样本 "+sid+" 有 "+r.data.error_count+" 个诊断","bad");
+}
+async function createItbFromSample(){
+  const sid = document.getElementById("itb-sample-select").value;
+  const r = await api("POST","/itbs",{itb_sample_id:sid});
+  document.getElementById("itb-out").textContent = JSON.stringify(r.data,null,2);
+  if (r.status===201){ toast("ITB 已入库："+r.data.itb.id,"ok"); await refreshItbs(); document.getElementById("itb-select").value=r.data.itb.id; }
+  else toast("ITB 入库被拒："+(r.data.error?.code||r.status),"bad");
+}
+async function createItbFromUpload(){
+  const f = document.getElementById("itb-file").files[0];
+  if (!f) return toast("请先选择 .itb 文件","bad");
+  const fd = new FormData(); fd.append("file", f, f.name);
+  const r = await fetch(API+"/itbs",{method:"POST",body:fd});
+  const data = await r.json();
+  document.getElementById("itb-out").textContent = JSON.stringify(data,null,2);
+  if (r.ok){ toast("ITB 已入库："+data.itb.id,"ok"); await refreshItbs(); document.getElementById("itb-select").value=data.itb.id; }
+  else toast("ITB 校验失败，未入库","bad");
+}
+async function refreshItbs(){
+  const r = await api("GET","/itbs");
+  itbs = r.data.itbs || [];
+  const sel = document.getElementById("itb-select");
+  const cur = sel.value;
+  sel.innerHTML = itbs.map(i=>`<option value="${i.id}">${i.name} · ${i.id} · ${i.size}B · 绑定 ${i.binding_count}${i.in_use?" · 在用":""}</option>`).join("")
+    || `<option value="">（暂无 ITB，请先入库）</option>`;
+  if (cur && itbs.some(i=>i.id===cur)) sel.value=cur;
+  const itb = itbs.find(i=>i.id===sel.value);
+  document.getElementById("itb-original-link").href = itb ? `${API}/itbs/${itb.id}/itb` : "#";
+}
+function selectedItbId(){ return document.getElementById("itb-select").value; }
+async function bindSelectedItb(){
+  const iid = selectedItbId(); const sid = selectedSlotId();
+  if(!iid) return toast("请先入库/选择 ITB","bad");
+  if(!sid) return toast("请先在卡片 3 选择/绑定槽位","bad");
+  const r = await api("POST",`/itbs/${iid}/bindings`,{slot_id:sid});
+  document.getElementById("itb-out").textContent = JSON.stringify(r.data,null,2);
+  if (r.status===201){ toast(`ITB ${iid} 已绑定槽位 ${sid}，装载区间仲裁通过`,"ok"); await refreshItbs(); await refreshSlots(); }
+  else toast("绑定被拒："+(r.data.errors?.[0]?.code||r.data.error?.code||r.status),"bad");
+}
+async function loadItbDetail(){
+  const iid = selectedItbId(); if(!iid) return;
+  const r = await api("GET",`/itbs/${iid}`);
+  document.getElementById("itb-out").textContent = JSON.stringify(r.data,null,2);
+}
+async function deleteSelectedItb(){
+  const iid = selectedItbId(); if(!iid) return;
+  if (!confirm("确认删除 ITB "+iid+"？若仍绑定槽位将被拒绝。")) return;
+  const r = await api("DELETE",`/itbs/${iid}`);
+  document.getElementById("itb-out").textContent = JSON.stringify(r.data,null,2);
+  if (r.ok){ toast("ITB 已删除","ok"); await refreshItbs(); }
+  else toast("删除被拒绝："+(r.data.error?.code||"")+"（需先解绑）","bad");
+}
+async function loadSlotItbBinding(){
+  const sid = selectedSlotId(); if(!sid) return toast("请先选择槽位","bad");
+  const r = await api("GET",`/slots/${sid}/itb-binding`);
+  document.getElementById("itb-out").textContent = JSON.stringify(r.data,null,2);
+  if (r.status!==200) toast("该槽位未绑定 ITB","bad");
+}
+async function unbindSlotItb(){
+  const sid = selectedSlotId(); if(!sid) return toast("请先选择槽位","bad");
+  const r = await api("DELETE",`/slots/${sid}/itb`);
+  document.getElementById("itb-out").textContent = JSON.stringify(r.data,null,2);
+  if (r.ok){ toast("已解绑 ITB："+r.data.unbound_itb,"ok"); await refreshItbs(); await refreshSlots(); }
+  else toast("解绑失败："+(r.data.error?.message||r.status),"bad");
 }
 function selectSample(id){ selectedSample=id; toast("已选中样本 "+id); }
 async function reportSample(id){
@@ -302,6 +420,8 @@ async function refreshSlots(){
     || `<option value="">（该底座暂无槽位）</option>`;
   if (cur && slots.some(s=>s.id===cur)) sel.value=cur;
   document.getElementById("slot-dtb-link").href = sel.value ? `${API}/slots/${sel.value}/dtb` : "#";
+  const itbLink = document.getElementById("slot-itb-link");
+  if (itbLink) itbLink.href = sel.value ? `${API}/slots/${sel.value}/itb` : "#";
 }
 function selectedSlotId(){ return document.getElementById("slot-select").value; }
 async function unbindSlot(){
